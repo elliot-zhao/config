@@ -39,6 +39,11 @@
   var generation = null;
   var finished = false;
   var attemptedWrite = false;
+  // 自动加白（定时、换网络、启动）遇到连不上时多等一会儿再重试；手动和只读查询保持快速重试。
+  var startedAt = Date.now();
+  var patientRetry = false;
+  // 模块里 timeout=60 秒：查询阶段的重试在 45 秒内结束，给添加请求和写记录留出时间。
+  var RETRY_DEADLINE = 45000;
   // 设备上的模块级名单，不绑定 token；更新脚本、修改 token 后仍保留。
   var networkKey = "po0_firewall_network_exclusions_v1";
   var selectedNode = "";
@@ -73,6 +78,8 @@
   }
   // 加白失败提醒：同样的失败原因只提醒一次；加白成功后清除，之后再失败会重新提醒。
   function failNotice(signature, body) {
+    // 重试次数和耗时每次都可能不同，不算作新的失败原因。
+    signature = String(signature).replace(/（试了[^）]*）/g, "");
     if (read(key + "_error") === signature) return;
     write(key + "_error", signature);
     try { $notification.post("po0 防火墙", "❌ 加白失败", redact(body)); } catch (_) {}
@@ -577,8 +584,30 @@
       limit: data.limit === undefined ? "?" : data.limit, matching: matching, applied: applied,
       ok: readonly || applied };
   }
+  // Surge 给的错误说明（如超时、网络断开），去掉 token 后截短。
+  function errorText(error) {
+    var s = typeof error === "string" ? error : error && (error.message || error.localizedDescription || error.error) || "";
+    if (!s && error) { try { s = JSON.stringify(error); } catch (_) { s = String(error); } }
+    s = redact(String(s || "")).replace(/\s+/g, " ").trim();
+    return s.length > 60 ? s.slice(0, 60) + "…" : s;
+  }
+  // 下一次重试前等多久；返回 null 表示不再重试。
+  // 手动、只读：1.5、3 秒，共 3 次（和原来一样）。
+  // 自动：手机刚唤醒或刚切到蜂窝时网络可能还没通，改为等 2、5、10、15 秒（约在第 0、2、7、17、32 秒请求），共 5 次；
+  // 剩余时间不够等这么久时，改为 1.5 秒后再试，时间不够一次请求就不再试。
+  function retryDelay(attempt) {
+    var steps = patientRetry ? [2000, 5000, 10000, 15000] : [1500, 3000];
+    var delay = steps[attempt - 1];
+    if (delay === undefined) return null;
+    if (patientRetry) {
+      var left = startedAt + RETRY_DEADLINE - Date.now();
+      if (left < delay + 10000) delay = left >= 11500 ? 1500 : null;
+    }
+    return delay;
+  }
   // force=true：「po0 手动加白」，不看节点、SSID Setting 和排除名单。
-  async function api(item, readonly, attempt, force) {
+  async function api(item, readonly, attempt, force, since) {
+    since = since || Date.now();
     if (!current()) return { cancelled: true };
     // 排除名单可能在等待配置读取或重试期间被另一个面板操作更新。
     if (!readonly && !force) { var excluded = networkExclusion(); if (excluded) return { error: excluded }; }
@@ -595,17 +624,21 @@
         headers: { "Cache-Control": "no-cache" } };
       function callback(error, resp, body) {
         var data = null; try { data = JSON.parse(body); } catch (_) {}
-        resolve({ error: !!error, status: Number(resp && resp.status || 0), data: data });
+        resolve({ error: !!error, reason: error ? errorText(error) : "", status: Number(resp && resp.status || 0), data: data });
       }
       try {
         if (readonly) $httpClient.get(opts, callback);
         else { opts.body = ""; opts.headers["Content-Type"] = "application/json"; $httpClient.post(opts, callback); }
-      } catch (_) { resolve({ error: true, status: 0 }); }
+      } catch (e) { resolve({ error: true, reason: errorText(e), status: 0 }); }
     });
     if (!current()) return { cancelled: true };
     var retry = response.error || !response.status || response.status >= 500 || (response.status === 400 && !response.data);
-    if (retry && attempt < 3) { await wait(1500 * attempt); return api(item, readonly, attempt + 1, force); }
-    if (response.error || !response.status) return { error: "网络请求失败（共尝试 " + attempt + " 次）" };
+    var delay = retry ? retryDelay(attempt) : null;
+    if (delay !== null) { await wait(delay); return api(item, readonly, attempt + 1, force, since); }
+    if (response.error || !response.status) {
+      var why = response.reason || "没有收到响应";
+      return { error: "网络请求失败：" + why + "（试了 " + attempt + " 次，" + Math.round((Date.now() - since) / 1000) + " 秒）" };
+    }
     if (response.status < 200 || response.status >= 300) return { error: "HTTP " + response.status + (response.status === 403 ? "：请检查 token 权限/固定槽位冲突" : "") };
     return normalize(response.data, item, readonly);
   }
@@ -689,6 +722,7 @@
     var readonly = action === "status";
     // 「po0 手动加白」：跳过节点过滤、SSID Setting 和排除名单，只做「先查后加」。
     var force = action === "add" && manual && !isCron && !supportedEvent;
+    patientRetry = !readonly && !force && (isCron || supportedEvent);
     if (!connected()) { done(card("po0 · 无网络", "未发送查询或加白请求。")); return; }
     var entries = tokens();
     var nodeChecked = false;
