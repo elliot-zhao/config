@@ -42,8 +42,11 @@
   // 自动加白（定时、换网络、启动）遇到连不上时多等一会儿再重试；手动和只读查询保持快速重试。
   var startedAt = Date.now();
   var patientRetry = false;
-  // 模块里 timeout=60 秒：查询阶段的重试在 45 秒内结束，给添加请求和写记录留出时间。
-  var RETRY_DEADLINE = 45000;
+  // 单次请求最多等 15 秒（和 w0ven/po0fw 的 Surge 脚本一致）。
+  var REQUEST_TIMEOUT = 15;
+  // 模块里 timeout=60 秒：所有请求都在脚本开始后 55 秒内结束，留时间写记录；剩余不到 5 秒就不再发请求。
+  var SCRIPT_BUDGET = 55000, MIN_ATTEMPT = 5000;
+  function remaining() { return startedAt + SCRIPT_BUDGET - Date.now(); }
   // 设备上的模块级名单，不绑定 token；更新脚本、修改 token 后仍保留。
   var networkKey = "po0_firewall_network_exclusions_v1";
   var selectedNode = "";
@@ -592,18 +595,15 @@
     return s.length > 60 ? s.slice(0, 60) + "…" : s;
   }
   // 下一次重试前等多久；返回 null 表示不再重试。
-  // 手动、只读：1.5、3 秒，共 3 次（和原来一样）。
-  // 自动：手机刚唤醒或刚切到蜂窝时网络可能还没通，改为等 2、5、10、15 秒（约在第 0、2、7、17、32 秒请求），共 5 次；
-  // 剩余时间不够等这么久时，改为 1.5 秒后再试，时间不够一次请求就不再试。
+  // 手动、只读：等 1.5、3 秒，共 3 次。
+  // 自动（定时、换网络、启动）：等 2、5、10、15 秒，最多 5 次。
+  // 剩余时间不够等这么久再完整请求一次时，改为 1.5 秒后再试；剩余不到 5 秒就不再试。
   function retryDelay(attempt) {
     var steps = patientRetry ? [2000, 5000, 10000, 15000] : [1500, 3000];
     var delay = steps[attempt - 1];
     if (delay === undefined) return null;
-    if (patientRetry) {
-      var left = startedAt + RETRY_DEADLINE - Date.now();
-      if (left < delay + 10000) delay = left >= 11500 ? 1500 : null;
-    }
-    return delay;
+    if (remaining() - delay < REQUEST_TIMEOUT * 1000) delay = 1500;
+    return remaining() - delay >= MIN_ATTEMPT ? delay : null;
   }
   // force=true：「po0 手动加白」，不看节点、SSID Setting 和排除名单。
   async function api(item, readonly, attempt, force, since) {
@@ -617,10 +617,16 @@
       if (nodeReason) return { error: nodeReason };
       var newExclusion = networkExclusion(); if (newExclusion) return { error: newExclusion };
     }
+    var left = remaining();
+    if (left < MIN_ATTEMPT) {
+      return { error: "脚本剩余时间不够再发请求，等下次检查" + (attempt > 1 ? "（试了 " + (attempt - 1) + " 次）" : "") };
+    }
+    // 时间快用完时缩短这一次的等待，保证脚本在 Surge 的 60 秒上限前结束。
+    var timeoutSec = Math.max(1, Math.min(REQUEST_TIMEOUT, Math.floor(left / 1000)));
     var response = await new Promise(function (resolve) {
       var url = API + encodeURIComponent(item.token);
       if (!readonly) url += "/add" + (item.slot === null ? "" : "?slot=" + item.slot);
-      var opts = { url: url, policy: "DIRECT", timeout: 10, "auto-redirect": false,
+      var opts = { url: url, policy: "DIRECT", timeout: timeoutSec, "auto-redirect": false,
         headers: { "Cache-Control": "no-cache" } };
       function callback(error, resp, body) {
         var data = null; try { data = JSON.parse(body); } catch (_) {}
